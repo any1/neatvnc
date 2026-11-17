@@ -22,6 +22,7 @@
 #include "enc/util.h"
 #include "enc/encoder.h"
 #include "parallel-deflate.h"
+#include "hash-table.h"
 
 #include <stdint.h>
 #include <unistd.h>
@@ -46,6 +47,8 @@ struct zrle_encoder {
 	struct nvnc_composite_fb current_fb;
 	struct pixman_region16 current_damage;
 
+	struct hash_table palette;
+
 	struct encoded_frame* current_result;
 	int n_rects;
 
@@ -62,36 +65,27 @@ static inline struct zrle_encoder* zrle_encoder(struct encoder* encoder)
 	return (struct zrle_encoder*)encoder;
 }
 
-static inline int find_colour_in_palette(uint8_t* palette, int len,
-		const uint8_t* colour, int bpp)
+static inline int find_colour_in_palette(const struct hash_table* palette,
+		const uint8_t* bytes, int bpp)
 {
-	for (int i = 0; i < len; ++i)
-		if (memcmp(palette + i * bpp, colour, bpp) == 0)
-			return i;
-
-	return -1;
+	uint32_t colour = 0;
+	memcpy(&colour, bytes, bpp);
+	return hash_table_find(palette, colour);
 }
 
-static int zrle_get_tile_palette(uint8_t* palette, const uint8_t* src,
+/* TODO: Maybe mask out the alpha channel */
+static int zrle_get_tile_palette(struct hash_table* palette, const uint8_t* src,
 		const int src_bpp, size_t length)
 {
-	int n = 0;
-
-	/* TODO: Maybe ignore the alpha channel */
-	memcpy(palette + (n++ * src_bpp), src, src_bpp);
-
 	for (size_t i = 0; i < length; ++i) {
 		const uint8_t* colour_addr = src + i * src_bpp;
-
-		if (find_colour_in_palette(palette, n, colour_addr, src_bpp) < 0) {
-			if (n >= 16)
-				return -1;
-
-			memcpy(palette + (n++ * src_bpp), colour_addr, src_bpp);
-		}
+		uint32_t colour = 0;
+		memcpy(&colour, colour_addr, src_bpp);
+		hash_table_insert(palette, colour);
+		if (palette->size > 127)
+			return -1;
 	}
-
-	return n;
+	return palette->size;
 }
 
 static void zrle_encode_unichrome_tile(struct vec* dst,
@@ -123,16 +117,23 @@ static void encode_run_length(struct vec* dst, uint8_t index, int run_length)
 	vec_fast_append_8(dst, run_length - 1);
 }
 
-static void zrle_encode_packed_tile(struct vec* dst,
+static void encode_colour_run_length(struct vec* dst, uint8_t index, int run_length)
+{
+	// TODO
+}
+
+static void zrle_encode_palette_tile(struct vec* dst,
 		const struct nvnc_pixel_format* dst_fmt,
-		const uint8_t* src, size_t length, uint8_t* palette,
-		int palette_size)
+		const uint8_t* src, size_t length,
+		const struct hash_table* palette)
 {
 	int bytes_per_cpixel = dst_fmt->bytes_per_pixel;
+	int palette_size = palette->size;
 
 	vec_fast_append_8(dst, 128 | palette_size);
 
-	vec_append(dst, palette, palette_size * bytes_per_cpixel);
+	for (int i = 0; i < palette_size; ++i)
+		vec_append(dst, &palette->values[i], bytes_per_cpixel);
 
 	int index;
 	int run_length = 1;
@@ -145,7 +146,7 @@ static void zrle_encode_packed_tile(struct vec* dst,
 			continue;
 		}
 
-		index = find_colour_in_palette(palette, palette_size,
+		index = find_colour_in_palette(palette,
 				src + (i - 1) * bytes_per_cpixel,
 				bytes_per_cpixel);
 		encode_run_length(dst, index, run_length);
@@ -153,40 +154,51 @@ static void zrle_encode_packed_tile(struct vec* dst,
 	}
 
 	if (run_length > 0) {
-		index = find_colour_in_palette(palette, palette_size,
+		index = find_colour_in_palette(palette,
 				src + (length - 1) * bytes_per_cpixel,
 				bytes_per_cpixel);
 		encode_run_length(dst, index, run_length);
 	}
 }
 
-static void zrle_encode_tile(struct vec* dst,
+static void zrle_encode_rle_tile(struct vec* dst,
+		const struct nvnc_pixel_format* dst_fmt,
+		const uint8_t* src, size_t length)
+{
+	int bytes_per_cpixel = dst_fmt->bytes_per_pixel;
+}
+
+static void zrle_encode_tile(struct zrle_encoder* self, struct vec* dst,
 		const struct nvnc_pixel_format* dst_fmt,
 		const uint8_t* src, size_t length)
 {
 	int bytes_per_cpixel = dst_fmt->bytes_per_pixel;
 	vec_clear(dst);
 
-	uint8_t palette[16 * 4];
-	int palette_size = zrle_get_tile_palette(palette, src, bytes_per_cpixel,
-			length);
+	memset(&self->palette, 0, sizeof(self->palette));
+	int palette_size = zrle_get_tile_palette(&self->palette, src,
+			bytes_per_cpixel, length);
 
 	if (palette_size == 1) {
-		zrle_encode_unichrome_tile(dst, dst_fmt, &palette[0]);
+		zrle_encode_unichrome_tile(dst, dst_fmt,
+				(uint8_t*)&self->palette.values[0]);
 		return;
 	}
 
+	int len_before = dst->len;
+
 	if (palette_size > 1) {
-		int len_before = dst->len;
-		zrle_encode_packed_tile(dst, dst_fmt, src, length, palette,
-				palette_size);
-
-		if (dst->len - len_before <= 1 + bytes_per_cpixel * length)
-			return;
-
-		// If a packed tile is bigger, we don't want to use it.
-		dst->len = len_before;
+		zrle_encode_palette_tile(dst, dst_fmt, src, length,
+				&self->palette);
+	} else if (palette_size < 0) {
+		zrle_encode_rle_tile(dst, dst_fmt, src, length);
 	}
+
+	if (dst->len - len_before <= 1 + bytes_per_cpixel * length)
+		return;
+
+	// If a packed tile is bigger, we don't want to use it.
+	dst->len = len_before;
 
 	vec_fast_append_8(dst, 0);
 
@@ -245,7 +257,7 @@ static int zrle_encode_box(struct zrle_encoder* self, struct vec* out,
 		};
 		nvnc_frame_copy_region(fb, &options);
 
-		zrle_encode_tile(&in, dst_fmt, tile, tile_width * tile_height);
+		zrle_encode_tile(self, &in, dst_fmt, tile, tile_width * tile_height);
 
 		parallel_deflate_feed(self->zs, out, in.data, in.len);
 	}

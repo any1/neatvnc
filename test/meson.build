@@ -27,6 +27,12 @@ http = executable('http', 'test-http.c',
 )
 test('http', http)
 
+hash_table = executable('hash-table', 'test-hash-table.c',
+	include_directories: inc,
+	dependencies: dependencies
+)
+test('hash-table', hash_table)
+
 if nettle.found() and python3.found()
 	rfb_test_server = executable('rfb-test-server', 'rfb-test-server.c',
 		include_directories: inc,

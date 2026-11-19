@@ -22,6 +22,7 @@
 #include "enc/util.h"
 #include "frame.h"
 #include "enc/encoder.h"
+#include "hash-table.h"
 
 #include <stdlib.h>
 #include <unistd.h>
@@ -44,6 +45,7 @@
 #define TIGHT_JPEG 0x90
 #define TIGHT_PNG 0xA0
 #define TIGHT_BASIC 0x00
+#define TIGHT_FILTER (1 << 6)
 
 #define TIGHT_STREAM(n) ((n) << 4)
 #define TIGHT_RESET(n) (1 << (n))
@@ -57,6 +59,12 @@
 struct encoder* tight_encoder_new(uint16_t width, uint16_t height);
 
 typedef void (*tight_done_fn)(struct vec* frame, void*);
+
+enum tight_filter {
+	TIGHT_COPY_FILTER = 0,
+	TIGHT_PALETTE_FILTER,
+	TIGHT_GRADIENT_FILTER,
+};
 
 struct tight_encoder_grid {
 	struct tight_tile* grid;
@@ -80,7 +88,10 @@ struct tight_encoder {
 	struct nvnc_pixel_format dfmt;
 
 	uint8_t tile_buf[4][TSL * TSL * 4];
+	size_t tile_buf_size[4];
 	struct nvnc_composite_fb composite_fb;
+
+	struct hash_table palette[4];
 
 	uint64_t pts;
 
@@ -321,20 +332,24 @@ static int tight_deflate(struct tight_tile* tile, void* src,
 	return 0;
 }
 
-static void tight_encode_tile_basic(struct tight_encoder* self,
-		struct tight_tile* tile, int fb_index, uint32_t x,
-		uint32_t y, uint32_t width, uint32_t height, int zs_index)
+static void tight_derive_pixel_format(struct nvnc_pixel_format* tfmt,
+		const struct nvnc_pixel_format* dfmt)
 {
-	z_stream* zs = &self->zs[zs_index];
+	if (dfmt->bytes_per_pixel == 4 && dfmt->red_size == 8 &&
+			dfmt->green_size == 8 && dfmt->blue_size == 8)
+		nvnc_pixel_format_from_fourcc(tfmt, DRM_FORMAT_BGR888);
+	else
+		*tfmt = *dfmt;
+}
+
+static void tight_encode_tile_basic_copy(struct tight_encoder* self,
+		struct tight_tile* tile, int fb_index, uint32_t x, uint32_t y,
+		uint32_t width, uint32_t height, int zs_index)
+{
 	tile->type = TIGHT_BASIC | TIGHT_STREAM(zs_index);
 
 	struct nvnc_pixel_format cfmt;
-	if (self->dfmt.bytes_per_pixel == 4 && self->dfmt.red_size == 8 &&
-			self->dfmt.green_size == 8 &&
-			self->dfmt.blue_size == 8)
-		nvnc_pixel_format_from_fourcc(&cfmt, DRM_FORMAT_BGR888);
-	else
-		cfmt = self->dfmt;
+	tight_derive_pixel_format(&cfmt, &self->dfmt);
 
 	int bytes_per_cpixel = cfmt.bytes_per_pixel;
 	assert(bytes_per_cpixel <= 4);
@@ -350,8 +365,101 @@ static void tight_encode_tile_basic(struct tight_encoder* self,
 		.format = &cfmt,
 	};
 	nvnc_frame_copy_region(fb, &options);
+}
 
-	size_t size = bytes_per_cpixel * width * height;
+static bool tight_encode_tile_basic_palette(struct tight_encoder* self,
+		struct tight_tile* tile, int fb_index, uint32_t x, uint32_t y,
+		uint32_t width, uint32_t height, int zs_index)
+{
+	struct nvnc_frame* fb = self->composite_fb.fbs[fb_index];
+	uint8_t* buf = self->tile_buf[zs_index];
+	struct hash_table* palette = &self->palette[zs_index];
+	memset(palette, 0, sizeof(*palette));
+
+	struct nvnc_pixel_format sfmt;
+	nvnc_pixel_format_from_fourcc(&sfmt, fb->fourcc_format);
+
+	// compose palette
+	for (uint32_t i = 0; i < width * height * sfmt.bytes_per_pixel;
+			i += sfmt.bytes_per_pixel) {
+		uint32_t colour = 0;
+		// TODO: This is the wrong source buffer
+		memcpy(&colour, buf, sfmt.bytes_per_pixel);
+		if (!hash_table_insert(palette, colour))
+			return false;
+	}
+
+	struct nvnc_pixel_format cfmt;
+	tight_derive_pixel_format(&cfmt, &self->dfmt);
+
+	if (palette->size == 1) {
+		tile->type = TIGHT_FILL;
+		self->tile_buf_size[zs_index] = cfmt.bytes_per_pixel;
+		uint32_t colour = palette->values[0];
+		nvnc_convert_pixels(buf, &cfmt, (const uint8_t*)&colour, &sfmt, 1);
+		return true;
+	}
+
+	tile->type = TIGHT_BASIC | TIGHT_FILTER | TIGHT_STREAM(zs_index);
+	int pos = 0;
+	buf[pos++] = TIGHT_PALETTE_FILTER;
+
+	// encode palette
+	buf[pos++] = palette->size - 1;
+	for (uint32_t i = 0; i < palette->size; ++i) {
+		uint32_t colour = palette->values[i];
+		nvnc_convert_pixels(buf + pos++, &cfmt,
+				(const uint8_t*)&colour, &sfmt, 1);
+	}
+
+	// encode picture
+	int n_pixels = width * height;
+	if (palette->size == 2) {
+		for (int i = 0; i < n_pixels; i++) {
+			uint32_t colour = 0;
+			uint8_t* src_buf = NULL; // TODO: assign fb buffer and apply stride
+			memcpy(&colour, src_buf + i * sfmt.bytes_per_pixel,
+					sfmt.bytes_per_pixel);
+			int index = hash_table_find(palette, colour);
+			int byte = pos + (i >> 3);
+			int shift = 7 - (i & 7);
+			buf[byte] |= (index << shift);
+		}
+		pos += UDIV_UP(n_pixels, 8);
+	} else {
+		for (int i = 0; i < n_pixels; i++) {
+			uint32_t colour = 0;
+			uint8_t* src_buf = NULL; // TODO: assign fb buffer and apply stride
+			memcpy(&colour, src_buf + i * sfmt.bytes_per_pixel,
+					sfmt.bytes_per_pixel);
+			buf[pos++] = hash_table_find(palette, colour);
+		}
+	}
+
+	self->tile_buf_size[zs_index] = pos;
+	return true;
+}
+
+static void tight_encode_tile_basic(struct tight_encoder* self,
+		struct tight_tile* tile, int fb_index, uint32_t x, uint32_t y,
+		uint32_t width, uint32_t height, int zs_index)
+{
+	if (!tight_encode_tile_basic_palette(self, tile, fb_index, x, y, width,
+				height, zs_index)) {
+		tight_encode_tile_basic_copy(self, tile, fb_index, x, y, width,
+				height, zs_index);
+	}
+
+	uint8_t* buf = self->tile_buf[zs_index];
+	z_stream* zs = &self->zs[zs_index];
+	size_t size = self->tile_buf_size[zs_index];
+
+	struct nvnc_pixel_format cfmt;
+	tight_derive_pixel_format(&cfmt, &self->dfmt);
+
+	int bytes_per_cpixel = cfmt.bytes_per_pixel;
+	assert(bytes_per_cpixel <= 4);
+
 	if (size < BASIC_COMPRESSION_THRESHOLD) {
 		memcpy(tile->buffer, buf, size);
 		tile->size = size;

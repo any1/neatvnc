@@ -571,6 +571,10 @@ struct nvnc_buffer* nvnc_buffer_pool_acquire(struct nvnc_buffer_pool*);
  *
  * An nvnc_buffer object will be allocated internally by this function with a
  * type of NVNC_BUFFER_SIMPLE. See nvnc_buffer_new();
+ *
+ * Since version 1.1.0, if the stride argument is set to 0, the optimal stride
+ * will be derived from the width and the pixel format, such that rows align
+ * with cache lines.
  */
 struct nvnc_frame* nvnc_frame_new(uint16_t width, uint16_t height,
 		uint32_t fourcc_format, uint16_t stride);

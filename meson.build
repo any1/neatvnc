@@ -107,6 +107,7 @@ sources = [
 	'src/display.c',
 	'src/enc/tight.c',
 	'src/enc/util.c',
+	'src/enc/precompressor.c',
 	'src/qnum-to-evdev.c',
 	'src/transform-util.c',
 	'src/damage-refinery.c',

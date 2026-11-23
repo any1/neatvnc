@@ -93,6 +93,7 @@ sources_dep = declare_dependency(
 		'src/auth/common.c',
 		'src/server.c',
 		'src/vec.c',
+		'src/enc/precompressor.c',
 		'src/enc/zrle.c',
 		'src/enc/raw.c',
 		'src/pixels.c',

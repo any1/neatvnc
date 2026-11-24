@@ -96,3 +96,6 @@ uint16_t nvnc_composite_fb_height(const struct nvnc_composite_fb* self);
 uint64_t nvnc_composite_fb_pts(const struct nvnc_composite_fb* self);
 
 void nvnc_composite_fb_validate(const struct nvnc_composite_fb* self);
+
+void nvnc_composite_fb_copy_region(const struct nvnc_composite_fb* self,
+		const struct nvnc_frame_copy_options* options);

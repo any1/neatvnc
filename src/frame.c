@@ -517,7 +517,8 @@ static bool nvnc_composite_fb_contains_overlaps(
 			struct nvnc_frame* b = self->fbs[j];
 			assert(b);
 
-			return nvnc_frames_overlap(a, b);
+			if (nvnc_frames_overlap(a, b))
+				return true;
 		}
 	}
 

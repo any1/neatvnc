@@ -486,7 +486,7 @@ static bool nvnc_frames_overlap(const struct nvnc_frame* a, const struct nvnc_fr
 	int b_x1 = b->x_off + b->width;
 	int b_y0 = b->y_off;
 	int b_y1 = b->y_off + b->height;
-	return a_x0 < b_x1 && a_x1 > b_x0 && a_y0 > b_y1 && a_y1 < b_y0;
+	return a_x0 < b_x1 && a_x1 > b_x0 && a_y0 < b_y1 && a_y1 > b_y0;
 }
 
 static bool nvnc_composite_fb_starts_at_zero(

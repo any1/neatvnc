@@ -478,14 +478,18 @@ uint64_t nvnc_composite_fb_pts(const struct nvnc_composite_fb* self)
 
 static bool nvnc_frames_overlap(const struct nvnc_frame* a, const struct nvnc_frame* b)
 {
+	uint16_t a_width, a_height, b_width, b_height;
+	nvnc_frame_get_effective_logical_size(a, &a_width, &a_height);
+	nvnc_frame_get_effective_logical_size(b, &b_width, &b_height);
+
 	int a_x0 = a->x_off;
-	int a_x1 = a->x_off + a->width;
+	int a_x1 = a->x_off + a_width;
 	int a_y0 = a->y_off;
-	int a_y1 = a->y_off + a->height;
+	int a_y1 = a->y_off + a_height;
 	int b_x0 = b->x_off;
-	int b_x1 = b->x_off + b->width;
+	int b_x1 = b->x_off + b_width;
 	int b_y0 = b->y_off;
-	int b_y1 = b->y_off + b->height;
+	int b_y1 = b->y_off + b_height;
 	return a_x0 < b_x1 && a_x1 > b_x0 && a_y0 < b_y1 && a_y1 > b_y0;
 }
 

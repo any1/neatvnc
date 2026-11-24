@@ -536,3 +536,43 @@ void nvnc_composite_fb_validate(const struct nvnc_composite_fb* self)
 	nvnc_assert(nvnc_composite_fb_starts_at_zero(self),
 			"Composites must start at (x, y) = (0, 0)");
 }
+
+void nvnc_composite_fb_copy_region(const struct nvnc_composite_fb* self,
+		const struct nvnc_frame_copy_options* options)
+{
+	int crop_x0 = options->crop.x;
+	int crop_y0 = options->crop.y;
+	int crop_x1 = crop_x0 + options->crop.width;
+	int crop_y1 = crop_y0 + options->crop.height;
+
+	int bpp = options->format->bytes_per_pixel;
+	int32_t dst_byte_stride = options->stride * bpp;
+
+	for (int i = 0; i < self->n_fbs; ++i) {
+		const struct nvnc_frame* frame = self->fbs[i];
+
+		int x0 = MAX(crop_x0, (int)frame->x_off);
+		int y0 = MAX(crop_y0, (int)frame->y_off);
+		int x1 = MIN(crop_x1, frame->x_off + frame->width);
+		int y1 = MIN(crop_y1, frame->y_off + frame->height);
+
+		if (x0 >= x1 || y0 >= y1)
+			continue;
+
+		struct nvnc_frame_copy_options frame_options = {
+			.crop = {
+				x0 - frame->x_off,
+				y0 - frame->y_off,
+				x1 - x0,
+				y1 - y0,
+			},
+			.buffer = options->buffer +
+				(y0 - crop_y0) * dst_byte_stride +
+				(x0 - crop_x0) * bpp,
+			.stride = options->stride,
+			.format = options->format,
+		};
+
+		nvnc_frame_copy_region(frame, &frame_options);
+	}
+}

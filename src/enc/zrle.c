@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019 - 2025 Andri Yngvason
+ * Copyright (c) 2019 - 2026 Andri Yngvason
  *
  * Permission to use, copy, modify, and/or distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -20,9 +20,9 @@
 #include "pixels.h"
 #include "frame.h"
 #include "enc/util.h"
+#include "enc/precompressor.h"
 #include "enc/encoder.h"
 #include "parallel-deflate.h"
-#include "hash-table.h"
 
 #include <stdint.h>
 #include <unistd.h>
@@ -33,21 +33,26 @@
 #include <aml.h>
 #include <zlib.h>
 
-#define TILE_LENGTH 64
+#include <stdio.h>
+
+#define TSL 64
+
+static_assert(TSL == PRECOMPRESSOR_TSL,
+		"precompressor tile size must match zrle tile size");
 
 #define UDIV_UP(a, b) (((a) + (b) - 1) / (b))
+#define ALIGN_UP(n, a) (UDIV_UP(n, a) * a)
 
 struct encoder* zrle_encoder_new(void);
 
 struct zrle_encoder {
 	struct encoder encoder;
+	struct precompressor precompressor;
 
 	struct nvnc_pixel_format output_format;
 
 	struct nvnc_composite_fb current_fb;
 	struct pixman_region16 current_damage;
-
-	struct hash_table palette;
 
 	struct encoded_frame* current_result;
 	int n_rects;
@@ -65,50 +70,16 @@ static inline struct zrle_encoder* zrle_encoder(struct encoder* encoder)
 	return (struct zrle_encoder*)encoder;
 }
 
-static inline int find_colour_in_palette(const struct hash_table* palette,
-		const uint8_t* bytes, int bpp)
+static void zrle_encode_unichrome_tile(struct zrle_encoder* self,
+		struct vec* dst, struct precompressor_tile* tile)
 {
-	uint32_t colour = 0;
-	memcpy(&colour, bytes, bpp);
-	return hash_table_find(palette, colour);
-}
-
-/* TODO: Maybe mask out the alpha channel */
-static int zrle_get_tile_palette(struct hash_table* palette, const uint8_t* src,
-		const int src_bpp, size_t length)
-{
-	for (size_t i = 0; i < length; ++i) {
-		const uint8_t* colour_addr = src + i * src_bpp;
-		uint32_t colour = 0;
-		memcpy(&colour, colour_addr, src_bpp);
-		hash_table_insert(palette, colour);
-		if (palette->size > 127)
-			return -1;
-	}
-	return palette->size;
-}
-
-static void zrle_encode_unichrome_tile(struct vec* dst,
-		const struct nvnc_pixel_format* dst_fmt, uint8_t* colour)
-{
-	int bytes_per_cpixel = dst_fmt->bytes_per_pixel;
-
+	int bpp = self->precompressor.format.bytes_per_pixel;
 	vec_fast_append_8(dst, 1);
-
-	memcpy(((uint8_t*)dst->data) + 1, colour, bytes_per_cpixel);
-
-	dst->len += bytes_per_cpixel;
+	vec_append(dst, &tile->palette.values[0], bpp);
 }
 
-static void encode_run_length(struct vec* dst, uint8_t index, int run_length)
+static void encode_run_length(struct vec* dst, int run_length)
 {
-	if (run_length == 1) {
-		vec_fast_append_8(dst, index);
-		return;
-	}
-
-	vec_fast_append_8(dst, index | 128);
-
 	while (run_length > 255) {
 		vec_fast_append_8(dst, 255);
 		run_length -= 255;
@@ -117,118 +88,162 @@ static void encode_run_length(struct vec* dst, uint8_t index, int run_length)
 	vec_fast_append_8(dst, run_length - 1);
 }
 
-static void encode_colour_run_length(struct vec* dst, uint8_t index, int run_length)
+static void zrle_encode_rle_palette_tile(struct zrle_encoder* self,
+		struct precompressor_tile* tile, struct vec* dst)
 {
-	// TODO
+	int bpp = self->precompressor.format.bytes_per_pixel;
+
+	vec_fast_append_8(dst, 128 | tile->palette.size);
+
+	for (uint32_t i = 0; i < tile->palette.size; ++i)
+		vec_append(dst, &tile->palette.values[i], bpp);
+
+	int start = 0;
+	for (int i = 0; i < tile->n_runs; ++i) {
+		int end = tile->runs[i];
+		uint32_t colour = 0;
+		memcpy(&colour, tile->buffer + start * bpp, bpp);
+		int index = hash_table_find(&tile->palette, colour);
+		int run_length = end - start;
+		if (run_length == 1) {
+			vec_fast_append_8(dst, index);
+		} else {
+			vec_fast_append_8(dst, index | 128);
+			encode_run_length(dst, run_length);
+		}
+		start = end;
+	}
 }
 
-static void zrle_encode_palette_tile(struct vec* dst,
-		const struct nvnc_pixel_format* dst_fmt,
-		const uint8_t* src, size_t length,
-		const struct hash_table* palette)
+static void zrle_set_bits(uint8_t* dst, int packing, int index, uint8_t value)
 {
-	int bytes_per_cpixel = dst_fmt->bytes_per_pixel;
-	int palette_size = palette->size;
+	index *= packing;
+	dst[index >> 3] |= value << (8 - packing - (index & 7));
+}
 
-	vec_fast_append_8(dst, 128 | palette_size);
+static void zrle_encode_bit_packed_palette_tile(struct zrle_encoder* self,
+		struct precompressor_tile* tile, int width, int height,
+		struct vec* dst)
+{
+	int bpp = self->precompressor.format.bytes_per_pixel;
+	int palette_size = tile->palette.size;
+
+	vec_fast_append_8(dst, palette_size);
 
 	for (int i = 0; i < palette_size; ++i)
-		vec_append(dst, &palette->values[i], bytes_per_cpixel);
+		vec_append(dst, &tile->palette.values[i], bpp);
 
-	int index;
-	int run_length = 1;
+	int packing;
+	if (palette_size == 2)
+		packing = 1;
+	else if (palette_size == 3 || palette_size == 4)
+		packing = 2;
+	else
+		packing = 4;
 
-	for (size_t i = 1; i < length; ++i) {
-		if (memcmp(src + i * bytes_per_cpixel,
-				src + (i - 1) * bytes_per_cpixel,
-				bytes_per_cpixel) == 0) {
-			run_length++;
-			continue;
+	int row_size = UDIV_UP(width, 8 / packing);
+
+	for (int y = 0; y < height; ++y) {
+		uint8_t* row = ((uint8_t*)dst->data) + dst->len;
+		vec_append_zero(dst, row_size);
+
+		for (int x = 0; x < width; ++x) {
+			uint32_t colour = 0;
+			memcpy(&colour, tile->buffer + (y * width + x) * bpp, bpp);
+			int index = hash_table_find(&tile->palette, colour);
+			zrle_set_bits(row, packing, x, index);
 		}
-
-		index = find_colour_in_palette(palette,
-				src + (i - 1) * bytes_per_cpixel,
-				bytes_per_cpixel);
-		encode_run_length(dst, index, run_length);
-		run_length = 1;
-	}
-
-	if (run_length > 0) {
-		index = find_colour_in_palette(palette,
-				src + (length - 1) * bytes_per_cpixel,
-				bytes_per_cpixel);
-		encode_run_length(dst, index, run_length);
 	}
 }
 
-static void zrle_encode_rle_tile(struct vec* dst,
-		const struct nvnc_pixel_format* dst_fmt,
-		const uint8_t* src, size_t length)
+static void zrle_encode_rle_tile(struct zrle_encoder* self,
+		struct precompressor_tile* tile, struct vec* dst)
+		
 {
-	int bytes_per_cpixel = dst_fmt->bytes_per_pixel;
+	int bpp = self->precompressor.format.bytes_per_pixel;
+
+	vec_fast_append_8(dst, 128);
+
+	int start = 0;
+	for (int i = 0; i < tile->n_runs; ++i) {
+		int end = tile->runs[i];
+		uint8_t* colour = tile->buffer + (start * bpp);
+		vec_append(dst, colour, bpp);
+		encode_run_length(dst, end - start);
+		start = end;
+	}
+}
+
+static bool zrle_encode_packed_tile(struct zrle_encoder* self,
+		struct vec* dst, struct precompressor_tile* tile, int width,
+		int height)
+{
+	int palette_size = tile->palette.size;
+	bool rle_ok = tile->n_runs < PRECOMPRESSOR_MAX_RUNS;
+
+	// TODO: Calculate rle profit limit based on bpp and tile size
+
+	if (palette_size == 1) {
+		zrle_encode_unichrome_tile(self, dst, tile);
+		return true;
+	}
+
+	if (palette_size <= 16) {
+		zrle_encode_bit_packed_palette_tile(self, tile, width, height, dst);
+		return true;
+	}
+
+	if (rle_ok && palette_size <= 127) {
+		zrle_encode_rle_palette_tile(self, tile, dst);
+		return true;
+	}
+
+	if (rle_ok) {
+		zrle_encode_rle_tile(self, tile, dst);
+		return true;
+	}
+
+	return false;
 }
 
 static void zrle_encode_tile(struct zrle_encoder* self, struct vec* dst,
-		const struct nvnc_pixel_format* dst_fmt,
-		const uint8_t* src, size_t length)
+		int x, int y, int width, int height)
 {
-	int bytes_per_cpixel = dst_fmt->bytes_per_pixel;
 	vec_clear(dst);
 
-	memset(&self->palette, 0, sizeof(self->palette));
-	int palette_size = zrle_get_tile_palette(&self->palette, src,
-			bytes_per_cpixel, length);
+	int length = width * height;
+	int col = UDIV_UP(x, TSL);
+	int row = UDIV_UP(y, TSL);
 
-	if (palette_size == 1) {
-		zrle_encode_unichrome_tile(dst, dst_fmt,
-				(uint8_t*)&self->palette.values[0]);
-		return;
-	}
+	struct precompressor_tile* tile =
+		precompressor_tile_by_coord(&self->precompressor, col, row);
 
 	int len_before = dst->len;
 
-	if (palette_size > 1) {
-		zrle_encode_palette_tile(dst, dst_fmt, src, length,
-				&self->palette);
-	} else if (palette_size < 0) {
-		zrle_encode_rle_tile(dst, dst_fmt, src, length);
-	}
-
-	if (dst->len - len_before <= 1 + bytes_per_cpixel * length)
+	int bpp = self->precompressor.format.bytes_per_pixel;
+	bool packing_ok = zrle_encode_packed_tile(self, dst, tile, width, height);
+	if (packing_ok && dst->len - len_before <= (size_t)1 + bpp * length)
 		return;
 
 	// If a packed tile is bigger, we don't want to use it.
 	dst->len = len_before;
 
 	vec_fast_append_8(dst, 0);
-
-	memcpy(((uint8_t*)dst->data) + 1, src, bytes_per_cpixel * length);
-
-	dst->len += bytes_per_cpixel * length;
+	vec_append(dst, tile->buffer, bpp * length);
 }
 
 static int zrle_encode_box(struct zrle_encoder* self, struct vec* out,
-		const struct nvnc_pixel_format* dst_fmt,
-		const struct nvnc_frame* fb, int x, int y, int width,
-		int height)
+		int x, int y, int width, int height)
 {
 	int r = -1;
-	int bytes_per_cpixel = dst_fmt->bytes_per_pixel;
 	struct vec in;
 
-	uint16_t x_pos = fb->x_off;
-	uint16_t y_pos = fb->y_off;
+	int bpp = self->precompressor.format.bytes_per_pixel;
 
-	uint8_t* tile = malloc(TILE_LENGTH * TILE_LENGTH * 4);
-	if (!tile)
+	if (vec_init(&in, 1 + bpp * width * height + 16 * 4) < 0)
 		goto failure;
 
-	if (vec_init(&in, 1 + bytes_per_cpixel * TILE_LENGTH * TILE_LENGTH +
-				16 * 4) < 0)
-		goto failure;
-
-	r = nvnc__encode_rect_head(out, RFB_ENCODING_ZRLE, x_pos + x, y_pos + y,
-			width, height);
+	r = nvnc__encode_rect_head(out, RFB_ENCODING_ZRLE, x, y, width, height);
 	if (r < 0)
 		goto failure;
 
@@ -236,28 +251,19 @@ static int zrle_encode_box(struct zrle_encoder* self, struct vec* out,
 	size_t size_index = out->len;
 	vec_append_zero(out, 4);
 
-	int n_tiles = UDIV_UP(width, TILE_LENGTH) * UDIV_UP(height, TILE_LENGTH);
+	int n_columns = UDIV_UP(width, TSL);
+	int n_rows = UDIV_UP(height, TSL);
+	int n_tiles = n_columns * n_rows;
 
 	for (int i = 0; i < n_tiles; ++i) {
-		int tile_x = (i % UDIV_UP(width, TILE_LENGTH)) * TILE_LENGTH;
-		int tile_y = (i / UDIV_UP(width, TILE_LENGTH)) * TILE_LENGTH;
+		int tile_x = (i % UDIV_UP(width, TSL)) * TSL;
+		int tile_y = (i / UDIV_UP(width, TSL)) * TSL;
 
-		int tile_width = width - tile_x >= TILE_LENGTH ? TILE_LENGTH
-		                                               : width - tile_x;
-		int tile_height = height - tile_y >= TILE_LENGTH
-		                          ? TILE_LENGTH
-		                          : height - tile_y;
+		int tile_width = width - tile_x >= TSL ? TSL : width - tile_x;
+		int tile_height = height - tile_y >= TSL ? TSL : height - tile_y;
 
-		struct nvnc_frame_copy_options options = {
-			.crop = { x + tile_x, y + tile_y, tile_width,
-				tile_height },
-			.buffer = tile,
-			.stride = tile_width,
-			.format = dst_fmt,
-		};
-		nvnc_frame_copy_region(fb, &options);
-
-		zrle_encode_tile(self, &in, dst_fmt, tile, tile_width * tile_height);
+		zrle_encode_tile(self, &in, x + tile_x, y + tile_y,
+				tile_width, tile_height);
 
 		parallel_deflate_feed(self->zs, out, in.data, in.len);
 	}
@@ -269,23 +275,17 @@ static int zrle_encode_box(struct zrle_encoder* self, struct vec* out,
 
 failure:
 	vec_destroy(&in);
-	free(tile);
 	return r;
 #undef CHUNK
 }
 
-static int zrle_encode_frame(struct zrle_encoder* self,
-		struct vec* dst, const struct nvnc_pixel_format* dst_fmt,
-		struct nvnc_frame* src, struct pixman_region16* region)
+static int zrle_encode_frame(struct zrle_encoder* self, struct vec* dst,
+		struct pixman_region16* region)
 {
-	int rc __attribute__((unused)) = -1;
+	int rc = -1;
 
 	int n_rects = 0;
 	struct pixman_box16* box = pixman_region_rectangles(region, &n_rects);
-
-	rc = nvnc_frame_map(src);
-	if (rc < 0)
-		return -1;
 
 	for (int i = 0; i < n_rects; ++i) {
 		int x = box[i].x1;
@@ -293,9 +293,7 @@ static int zrle_encode_frame(struct zrle_encoder* self,
 		int box_width = box[i].x2 - x;
 		int box_height = box[i].y2 - y;
 
-		rc = zrle_encode_box(self, dst, dst_fmt, src,
-				x - src->x_off, y - src->y_off,
-				box_width, box_height);
+		rc = zrle_encode_box(self, dst, x, y, box_width, box_height);
 		if (rc < 0)
 			return -1;
 	}
@@ -304,45 +302,30 @@ static int zrle_encode_frame(struct zrle_encoder* self,
 	return 0;
 }
 
-static void zlre_encoder_init_damage_subregions(struct zrle_encoder* self,
-		struct pixman_region16 subregions[])
-{
-	struct nvnc_composite_fb* cfb = &self->current_fb;
-
-	int n_rects = 0;
-	for (int i = 0; i < cfb->n_fbs; ++i) {
-		struct nvnc_frame* fb = cfb->fbs[i];
-		assert(fb);
-
-		pixman_region_init(&subregions[i]);
-		pixman_region_intersect_rect(&subregions[i],
-				&self->current_damage, fb->x_off, fb->y_off,
-				fb->width, fb->height);
-		n_rects += pixman_region_n_rects(&subregions[i]);
-	}
-
-	if (n_rects > UINT16_MAX) {
-		n_rects = cfb->n_fbs;
-
-		for (int i = 0; i < cfb->n_fbs; ++i) {
-			struct nvnc_frame* fb = cfb->fbs[i];
-			assert(fb);
-			pixman_region_fini(&subregions[i]);
-			pixman_region_init_rect(&subregions[i], fb->x_off,
-					fb->y_off, fb->width, fb->height);
-		}
-	}
-}
-
 static int zrle_encoder_alloc_output_buffer(struct zrle_encoder* self,
 		struct vec* dst)
 {
 	int n_rects = pixman_region_n_rects(&self->current_damage);
 	size_t bpp = self->output_format.bytes_per_pixel;
-	size_t buffer_size = nvnc__calculate_region_area(&self->current_damage) * bpp
-		+ n_rects * sizeof(struct rfb_server_fb_rect);
-
+	size_t buffer_size = nvnc__calculate_region_area(&self->current_damage)
+		* bpp + n_rects * sizeof(struct rfb_server_fb_rect);
 	return vec_init(dst, buffer_size);
+}
+
+static void fit_damage_to_grid(struct pixman_region16* dst,
+		struct pixman_region16* src)
+{
+	int n_rects = 0;
+	struct pixman_box16* rects = pixman_region_rectangles(src, &n_rects);
+
+	for (int i = 0; i < n_rects; ++i) {
+		int x1 = (rects[i].x1 / TSL) * TSL;
+		int y1 = (rects[i].y1 / TSL) * TSL;
+		int x2 = ALIGN_UP(rects[i].x2, TSL);
+		int y2 = ALIGN_UP(rects[i].y2, TSL);
+
+		pixman_region_union_rect(dst, dst, x1, y1, x2 - x1, y2 - y1);
+	}
 }
 
 static void zrle_encoder_do_work(struct aml_work* work)
@@ -353,36 +336,33 @@ static void zrle_encoder_do_work(struct aml_work* work)
 	struct nvnc_composite_fb* cfb = &self->current_fb;
 	assert(cfb->n_fbs != 0);
 
-	struct pixman_region16 subregions[NVNC_FB_COMPOSITE_MAX] = { 0 };
-	zlre_encoder_init_damage_subregions(self, subregions);
-
 	struct nvnc_pixel_format cpixel_format;
 	nvnc_pixel_format_to_cpixel(&cpixel_format, &self->output_format);
 
 	struct vec dst;
 	nvnc_assert(zrle_encoder_alloc_output_buffer(self, &dst) >= 0, "OOM");
 
-	self->n_rects = 0;
-
-	for (int i = 0; i < cfb->n_fbs; ++i) {
-		struct nvnc_frame* fb = cfb->fbs[i];
-		assert(fb);
-
-		rc = zrle_encode_frame(self, &dst, &cpixel_format, fb,
-				&subregions[i]);
-		nvnc_assert(rc == 0, "Failed to encode frame");
+	if (memcmp(&self->precompressor.format, &cpixel_format,
+				sizeof(cpixel_format)) != 0) {
+		precompressor_deinit(&self->precompressor);
+		precompressor_init(&self->precompressor, &cpixel_format);
 	}
 
-	uint16_t width = nvnc_composite_fb_width(cfb);
-	uint16_t height = nvnc_composite_fb_height(cfb);
+	precompressor_run(&self->precompressor, cfb, &self->current_damage);
+
+	int width = nvnc_composite_fb_width(cfb);
+	int height = nvnc_composite_fb_height(cfb);
+
+	self->n_rects = 0;
+
+	rc = zrle_encode_frame(self, &dst, &self->current_damage);
+	nvnc_assert(rc == 0, "Failed to encode frame");
+
 	uint64_t pts = nvnc_composite_fb_pts(cfb);
 
 	self->current_result = nvnc__encoded_frame_new(dst.data, dst.len,
 			self->n_rects, width, height, pts);
 	assert(self->current_result);
-
-	for (int i = 0; i < cfb->n_fbs; ++i)
-		pixman_region_fini(&subregions[i]);
 }
 
 static void zrle_encoder_on_done(struct aml_work* work)
@@ -453,6 +433,7 @@ static void zrle_encoder_destroy(struct encoder* encoder)
 		aml_unref(self->work);
 	if (self->current_result)
 		encoded_frame_unref(self->current_result);
+	precompressor_deinit(&self->precompressor);
 	free(self);
 }
 
@@ -476,7 +457,14 @@ static int zrle_encoder_encode(struct encoder* encoder,
 		return -1;
 
 	nvnc_composite_fb_copy(&self->current_fb, fb);
-	pixman_region_copy(&self->current_damage, damage);
+
+	fit_damage_to_grid(&self->current_damage, damage);
+
+	// grid fitted damage must not extend beyond the frame
+	int width = nvnc_composite_fb_width(fb);
+	int height = nvnc_composite_fb_height(fb);
+	pixman_region_intersect_rect(&self->current_damage,
+			&self->current_damage, 0, 0, width, height);
 
 	encoder_ref(&self->encoder);
 

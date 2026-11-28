@@ -33,6 +33,14 @@ hash_table = executable('hash-table', 'test-hash-table.c',
 )
 test('hash-table', hash_table)
 
+if libpng.found()
+	precompressor = executable('precompressor', 'test-precompressor.c',
+		include_directories: inc,
+		dependencies: [ dependencies, pngfb ],
+	)
+	test('precompressor', precompressor, args: [ rle_test_image ])
+endif
+
 if nettle.found() and python3.found()
 	rfb_test_server = executable('rfb-test-server', 'rfb-test-server.c',
 		include_directories: inc,

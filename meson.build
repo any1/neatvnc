@@ -294,6 +294,12 @@ if libpng.found()
 	)
 endif
 
+gen_test_image = [python3, files('scripts/gen-test-image.py')]
+rle_test_image = custom_target('rle-test-image',
+	output: 'rle-test-image.png',
+	command: [ gen_test_image, '@OUTPUT@' ]
+)
+
 if get_option('examples')
 	subdir('examples')
 endif

@@ -431,7 +431,8 @@ bool nvnc_has_auth(void);
  *   The user must authenticate
  *
  * NVNC_AUTH_REQUIRE_ENCRYPTION
- *   Non-encrypted authentication methods are not allowed
+ *   Non-encrypted security methods are not allowed. Setting this without
+ *   NVNC_AUTH_REQUIRE_AUTH results in VeNCrypt X509 without VNC credentials.
  *
  * NVNC_AUTH_ALLOW_BROKEN_CRYPTO
  *   Broken cryptography is allowed. To be used on trusted private networks
@@ -443,7 +444,8 @@ bool nvnc_has_auth(void);
  *
  * The authentication function is a user-defined callback that must result in
  * either nvnc_auth_creds_accept or nvnc_auth_creds_reject being called, either
- * directly or asynchronously.
+ * directly or asynchronously. It may be NULL when NVNC_AUTH_REQUIRE_AUTH is
+ * not set, for TLS-only servers.
  *
  * The credentials object must not be accessed after it has been resolved and
  * it must always be resolved eventually as resources will leak otherwise.

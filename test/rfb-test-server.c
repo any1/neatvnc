@@ -2,7 +2,8 @@
  * Minimal neatvnc test server for RFB handshake tests.
  *
  * Usage:
- *   rfb-test-server --port PORT --auth-mode none|des|vencrypt --password PASS
+ *   rfb-test-server --port PORT --auth-mode none|des|vencrypt|tls
+ *                   --password PASS
  *   rfb-test-server --encrypt-challenge HEX --password PASS
  *
  * In server mode: starts listening, prints "READY <port>\n" to stdout,
@@ -123,7 +124,7 @@ int main(int argc, char* argv[])
 	/* Server mode */
 	if (!port_str) {
 		fprintf(stderr, "Usage: rfb-test-server --port PORT "
-				"--auth-mode none|des|vencrypt "
+				"--auth-mode none|des|vencrypt|tls "
 				"--password PASS [--username USER] "
 				"[--tls-cert CERT --tls-key KEY]\n");
 		return 1;
@@ -170,6 +171,21 @@ int main(int argc, char* argv[])
 		}
 		rc = nvnc_enable_auth(server, NVNC_AUTH_REQUIRE_AUTH,
 				on_auth, NULL);
+		assert(rc == 0);
+	} else if (strcmp(auth_mode, "tls") == 0 ||
+			strcmp(auth_mode, "vencrypt-none") == 0) {
+		if (!tls_cert || !tls_key) {
+			fprintf(stderr, "--auth-mode %s requires cert/key\n",
+					auth_mode);
+			return 1;
+		}
+		rc = nvnc_set_tls_creds(server, tls_key, tls_cert);
+		if (rc != 0) {
+			fprintf(stderr, "Failed to set TLS credentials\n");
+			return 1;
+		}
+		rc = nvnc_enable_auth(server, NVNC_AUTH_REQUIRE_ENCRYPTION,
+				NULL, NULL);
 		assert(rc == 0);
 	}
 

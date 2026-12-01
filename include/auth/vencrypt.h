@@ -20,4 +20,5 @@ struct nvnc_client;
 
 int vencrypt_send_version(struct nvnc_client* client);
 int vencrypt_handle_message(struct nvnc_client* client);
+void vencrypt_handle_x509_none_tls_ready(struct nvnc_client* client);
 

@@ -13,6 +13,8 @@ Verifies:
 - VeNCrypt: X509_PLAIN auth success with correct credentials
 - VeNCrypt: X509_PLAIN auth failure with wrong password
 - VeNCrypt: X509_PLAIN auth failure with wrong username
+- VeNCrypt: X509None TLS-only handshake without VNC credentials
+- VeNCrypt: plaintext security types are not offered when encryption is required
 - SetPixelFormat: true colour with 8, 16 or 32 bpp is accepted
 - SetPixelFormat: true colour with any other bpp closes the connection
 
@@ -48,7 +50,7 @@ class ServerProcess:
             args += ['--password', password]
         if username:
             args += ['--username', username]
-        if auth_mode == 'vencrypt':
+        if auth_mode in ('vencrypt', 'tls', 'vencrypt-none'):
             self._tmpdir = tempfile.mkdtemp(prefix='rfb-test-tls-')
             cert_path = os.path.join(self._tmpdir, 'cert.pem')
             key_path = os.path.join(self._tmpdir, 'key.pem')
@@ -188,7 +190,7 @@ class RFBConnection:
         p = password.encode('utf-8')
         self.sock.sendall(struct.pack('!II', len(u), len(p)) + u + p)
 
-    def do_vencrypt_handshake(self):
+    def do_vencrypt_handshake(self, subtype=262):
         """Complete VeNCrypt negotiation through TLS upgrade."""
         types = self.read_security_type_list()
         assert 19 in types, f'VeNCrypt (19) not in security types: {types}'
@@ -200,12 +202,14 @@ class RFBConnection:
 
         ok, subtypes = self.read_vencrypt_subtypes()
         assert ok == 0, f'VeNCrypt version not accepted: {ok}'
-        assert 262 in subtypes, f'X509_PLAIN (262) not in subtypes: {subtypes}'
-        self.send_vencrypt_subtype(262)
+        assert subtype in subtypes, \
+            f'VeNCrypt subtype {subtype} not in subtypes: {subtypes}'
+        self.send_vencrypt_subtype(subtype)
 
         subtype_ok = self.read_vencrypt_subtype_ok()
         assert subtype_ok == 1, f'Subtype not accepted: {subtype_ok}'
         self.upgrade_to_tls()
+        return subtypes
 
     def read_security_result_failure(self):
         """Read SecurityResult, expecting failure with reason string."""
@@ -415,6 +419,76 @@ class TestVeNCrypt(unittest.TestCase):
         with self._connect_vencrypt() as c:
             c.send_vencrypt_plain_auth('wronguser', PASSWORD)
             c.read_security_result_failure()
+
+    def test_vencrypt_x509none_not_offered(self):
+        """VeNCrypt X509None is not offered when user authentication is required."""
+        with RFBConnection(self.server.port, 'RFB 003.008\n') as c:
+            types = c.read_security_type_list()
+            self.assertIn(19, types)
+            c.choose_security_type(19)
+            c.read_vencrypt_version()
+            c.send_vencrypt_version(0, 2)
+            ok, subtypes = c.read_vencrypt_subtypes()
+            self.assertEqual(ok, 0)
+            self.assertIn(262, subtypes)
+            self.assertNotIn(260, subtypes)
+
+
+class TestVeNCryptNoAuth(unittest.TestCase):
+    """TLS-only VeNCrypt X509None without VNC credentials."""
+
+    server = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ServerProcess('tls')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+
+    def test_tls_only_security_list(self):
+        """Encryption-only server offers VeNCrypt but no plaintext NONE."""
+        with RFBConnection(self.server.port, 'RFB 003.008\n') as c:
+            types = c.read_security_type_list()
+            self.assertIn(19, types)
+            self.assertNotIn(1, types)
+
+    def test_vencrypt_x509none_handshake(self):
+        """VeNCrypt X509None: TLS upgrade completes without VNC credentials."""
+        with RFBConnection(self.server.port, 'RFB 003.008\n') as c:
+            subtypes = c.do_vencrypt_handshake(260)
+            self.assertIn(260, subtypes)
+            self.assertNotIn(262, subtypes)
+            self.assertEqual(c.read_security_result(), 0)
+            c.sock.sendall(struct.pack('!B', 1))
+            width, height = c.read_server_init()
+            self.assertEqual((width, height), (64, 64))
+
+    def test_vencrypt_x509plain_not_offered(self):
+        """VeNCrypt X509_PLAIN is not offered when no user auth is required."""
+        with RFBConnection(self.server.port, 'RFB 003.008\n') as c:
+            types = c.read_security_type_list()
+            c.choose_security_type(19)
+            c.read_vencrypt_version()
+            c.send_vencrypt_version(0, 2)
+            ok, subtypes = c.read_vencrypt_subtypes()
+            self.assertEqual(ok, 0)
+            self.assertIn(260, subtypes)
+            self.assertNotIn(262, subtypes)
+
+    def test_vencrypt_x509plain_rejected(self):
+        """Selecting X509_PLAIN on a TLS-only server is rejected."""
+        with RFBConnection(self.server.port, 'RFB 003.008\n') as c:
+            types = c.read_security_type_list()
+            self.assertIn(19, types)
+            c.choose_security_type(19)
+            c.read_vencrypt_version()
+            c.send_vencrypt_version(0, 2)
+            c.read_vencrypt_subtypes()
+            c.send_vencrypt_subtype(262)
+            self.assertEqual(c.read_vencrypt_subtype_ok(), 0)
+            self.assertTrue(c.is_closed_by_server())
 
 
 class TestAuthBypass(unittest.TestCase):

@@ -327,7 +327,15 @@ static void init_security_types(struct nvnc* server)
 		}
 #endif
 	} else {
-		ADD_SECURITY_TYPE(RFB_SECURITY_TYPE_NONE);
+#ifdef ENABLE_TLS
+		if (server->tls_creds) {
+			ADD_SECURITY_TYPE(RFB_SECURITY_TYPE_VENCRYPT);
+		}
+#endif
+
+		if (!(server->auth_flags & NVNC_AUTH_REQUIRE_ENCRYPTION)) {
+			ADD_SECURITY_TYPE(RFB_SECURITY_TYPE_NONE);
+		}
 	}
 
 	if (server->n_security_types == 0) {
@@ -401,9 +409,29 @@ static int on_version_message_rfb33(struct nvnc_client* client)
 	}
 #endif
 
+#ifdef ENABLE_TLS
+	bool needs_tls = server->auth_flags &
+		(NVNC_AUTH_REQUIRE_AUTH | NVNC_AUTH_REQUIRE_ENCRYPTION);
+	if (needs_tls &&
+			is_allowed_security_type(server,
+					RFB_SECURITY_TYPE_VENCRYPT)) {
+		uint32_t sec_type = htonl(RFB_SECURITY_TYPE_VENCRYPT);
+		stream_write(client->net_stream, &sec_type, sizeof(sec_type));
+		vencrypt_send_version(client);
+		client->state = VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_VERSION;
+		return 12;
+	}
+#endif
+
 	if (server->auth_flags & NVNC_AUTH_REQUIRE_AUTH) {
 		security_handshake_failed(client,
 			"Authentication required, but not supported for RFB 3.3");
+		return -1;
+	}
+
+	if (server->auth_flags & NVNC_AUTH_REQUIRE_ENCRYPTION) {
+		security_handshake_failed(client,
+			"Encryption required, but not supported for RFB 3.3");
 		return -1;
 	}
 
@@ -2494,6 +2522,7 @@ static int try_read_client_message(struct nvnc_client* client)
 #ifdef ENABLE_TLS
 	case VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_VERSION:
 	case VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_SUBTYPE:
+	case VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_X509_NONE:
 	case VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_PLAIN_AUTH:
 		return vencrypt_handle_message(client);
 #endif
@@ -2562,6 +2591,13 @@ static void on_client_event(struct stream* stream, enum stream_event event)
 	struct nvnc_client* client = stream->userdata;
 
 	assert(client->net_stream && client->net_stream == stream);
+
+#ifdef ENABLE_TLS
+	if (event == STREAM_EVENT_TLS_READY) {
+		vencrypt_handle_x509_none_tls_ready(client);
+		return;
+	}
+#endif
 
 	if (event == STREAM_EVENT_REMOTE_CLOSED) {
 		nvnc_log(NVNC_LOG_INFO, "Client %p hung up", client);

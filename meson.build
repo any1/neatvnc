@@ -95,6 +95,7 @@ sources = [
 	'src/enc/zrle.c',
 	'src/enc/raw.c',
 	'src/pixels.c',
+	'src/pixel-conversion.c',
 	'src/buffer.c',
 	'src/buffer-pool.c',
 	'src/frame.c',

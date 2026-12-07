@@ -15,6 +15,7 @@
  */
 
 #include "pixels.h"
+#include "pixel-conversion.h"
 
 #include <stdlib.h>
 #include <assert.h>
@@ -22,6 +23,9 @@
 
 #define ALWAYS_INLINE inline __attribute__((always_inline))
 #define NEVER_INLINE __attribute__((__noinline__))
+
+#define CONCAT_(a, b) a ## b
+#define CONCAT(a, b) CONCAT_(a, b)
 
 struct nvnc_format_conversion_recipe {
 	const struct nvnc_pixel_format* restrict src;
@@ -255,7 +259,7 @@ static NEVER_INLINE void convert_pixels_dst1(uint8_t* restrict dst,
 	}
 }
 
-void nvnc_convert_pixels(uint8_t* restrict dst,
+void CONCAT(nvnc_convert_pixels_, SIMD_VARIANT)(uint8_t* restrict dst,
 		const struct nvnc_pixel_format* dst_fmt,
 		const uint8_t* restrict src,
 		const struct nvnc_pixel_format* src_fmt, size_t len)

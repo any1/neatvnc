@@ -95,7 +95,6 @@ sources = [
 	'src/enc/zrle.c',
 	'src/enc/raw.c',
 	'src/pixels.c',
-	'src/pixel-conversion.c',
 	'src/buffer.c',
 	'src/buffer-pool.c',
 	'src/frame.c',
@@ -245,6 +244,15 @@ if get_option('experimental')
 	config.set('ENABLE_EXPERIMENTAL', true)
 endif
 
+simd_variants = {
+	'default': [],
+}
+
+if host_machine.cpu_family() == 'x86_64'
+	simd_variants += { 'avx2': ['-mavx2'] }
+	config.set('HAVE_SIMD_AVX2', true)
+endif
+
 configure_file(
 	output: 'config.h',
 	configuration: config,
@@ -252,10 +260,26 @@ configure_file(
 
 library_version = meson.project_version().split('-')[0]
 
+simd_libs = []
+foreach variant, args : simd_variants
+	simd_libs += static_library(
+		'simd-' + variant,
+		'src/pixel-conversion.c',
+		c_args: args + [
+			'-O3',
+			'-DSIMD_VARIANT=' + variant,
+		],
+		dependencies: pixman,
+		include_directories: inc,
+		pic: true,
+	)
+endforeach
+
 neatvnc_internal = static_library(
 	'neatvnc-internal',
 	sources,
 	dependencies: dependencies,
+	link_whole: simd_libs,
 	include_directories: inc,
 	pic: true,
 )

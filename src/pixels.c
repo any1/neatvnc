@@ -14,8 +14,10 @@
  * PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include "config.h"
 #include "rfb-proto.h"
 #include "pixels.h"
+#include "pixel-conversion.h"
 
 #include <assert.h>
 #include <string.h>
@@ -189,6 +191,21 @@ void nvnc_pixel_format_to_cpixel(struct nvnc_pixel_format* dst,
 	dst->red_shift -= min_shift;
 	dst->green_shift -= min_shift;
 	dst->blue_shift -= min_shift;
+}
+
+void nvnc_convert_pixels(uint8_t* restrict dst,
+		const struct nvnc_pixel_format* dst_fmt,
+		const uint8_t* restrict src,
+		const struct nvnc_pixel_format* src_fmt, size_t len)
+{
+#ifdef HAVE_SIMD_AVX2
+	if (__builtin_cpu_supports("avx2")) {
+		nvnc_convert_pixels_avx2(dst, dst_fmt, src, src_fmt, len);
+		return;
+	}
+#endif
+
+	nvnc_convert_pixels_default(dst, dst_fmt, src, src_fmt, len);
 }
 
 int nvnc_pixel_format_from_fourcc(struct nvnc_pixel_format* dst, uint32_t src)

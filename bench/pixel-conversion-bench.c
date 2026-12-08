@@ -80,6 +80,9 @@ static int run_permutation(uint32_t src_fmt, uint32_t dst_fmt)
 		return -1;
 	}
 
+	// avoid page faults while measuring
+	memset(dst, 0, dst_size);
+
 	struct nvnc_pixel_format src_pixfmt, dst_pixfmt;
 	if (nvnc_pixel_format_from_fourcc(&src_pixfmt, src_fmt) < 0 ||
 			nvnc_pixel_format_from_fourcc(&dst_pixfmt,

@@ -11,6 +11,7 @@
 
 #define TSL PRECOMPRESSOR_TSL
 #define CACHE_LINE_SIZE 64
+#define ALWAYS_INLINE inline __attribute__((always_inline))
 
 struct precompressor_worker {
 	struct precompressor* precompressor;
@@ -48,12 +49,10 @@ void precompressor_deinit(struct precompressor* self)
 	pthread_cond_destroy(&self->cond);
 }
 
-static void precompressor_do_tile_rle(struct precompressor* self,
-		int col, int row, int width, int height, int bpp)
+static ALWAYS_INLINE void precompressor_do_tile_rle_inner(
+		struct precompressor* self, struct precompressor_tile* tile,
+		int width, int height, int bpp)
 {
-	struct precompressor_tile* tile =
-		precompressor_tile_by_coord(self, col, row);
-
 	int i;
 	int end = 0;
 	for (i = 0; i < PRECOMPRESSOR_MAX_RUNS; ++i) {
@@ -74,6 +73,34 @@ static void precompressor_do_tile_rle(struct precompressor* self,
 		tile->runs[i] = end; // end of run i
 	}
 	tile->n_runs = i;
+}
+
+static void precompressor_do_tile_rle(struct precompressor* self,
+		int col, int row, int width, int height, int bpp)
+{
+	struct precompressor_tile* tile =
+		precompressor_tile_by_coord(self, col, row);
+
+	/* This dispatch on bpp makes it so that the compiler generates code
+	 * that's specific to each bpp instead of calling memcmp inside the hot
+	 * loop.
+	 */
+	switch (bpp) {
+	case 1:
+		precompressor_do_tile_rle_inner(self, tile, width, height, 1);
+		break;
+	case 2:
+		precompressor_do_tile_rle_inner(self, tile, width, height, 2);
+		break;
+	case 3:
+		precompressor_do_tile_rle_inner(self, tile, width, height, 3);
+		break;
+	case 4:
+		precompressor_do_tile_rle_inner(self, tile, width, height, 4);
+		break;
+	default:
+		__builtin_unreachable();
+	};
 }
 
 static void precompressor_build_palette_from_rle(struct precompressor* self,

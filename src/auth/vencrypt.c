@@ -53,7 +53,10 @@ static int on_vencrypt_version_message(struct nvnc_client* client)
 	send_byte(client, 0);
 
 	struct rfb_vencrypt_subtypes_msg result = { .n = 1, };
-	result.types[0] = htonl(RFB_VENCRYPT_X509_PLAIN);
+	if (client->server->auth_flags & NVNC_AUTH_REQUIRE_AUTH)
+		result.types[0] = htonl(RFB_VENCRYPT_X509_PLAIN);
+	else
+		result.types[0] = htonl(RFB_VENCRYPT_X509_NONE);
 
 	update_min_rtt(client);
 
@@ -79,14 +82,26 @@ static int on_vencrypt_subtype_message(struct nvnc_client* client)
 	}
 
 	enum rfb_vencrypt_subtype subtype = ntohl(*msg);
+	bool auth_required =
+		client->server->auth_flags & NVNC_AUTH_REQUIRE_AUTH;
 
-	if (subtype != RFB_VENCRYPT_X509_PLAIN) {
+	bool subtype_allowed =
+		(subtype == RFB_VENCRYPT_X509_PLAIN && auth_required) ||
+		(subtype == RFB_VENCRYPT_X509_NONE && !auth_required);
+
+	if (!subtype_allowed) {
 		send_byte(client, 0);
 		nvnc_client_close(client);
 		return -1;
 	}
 
 	update_min_rtt(client);
+
+	if (subtype == RFB_VENCRYPT_X509_PLAIN)
+		client->state =
+			VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_PLAIN_AUTH;
+	else
+		client->state = VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_X509_NONE;
 
 	send_byte(client, 1);
 
@@ -95,9 +110,20 @@ static int on_vencrypt_subtype_message(struct nvnc_client* client)
 		return -1;
 	}
 
-	client->state = VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_PLAIN_AUTH;
-
 	return sizeof(*msg);
+}
+
+void vencrypt_handle_x509_none_tls_ready(struct nvnc_client* client)
+{
+	if (client->state != VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_X509_NONE)
+		return;
+
+	if (security_handshake_ok(client) < 0) {
+		nvnc_client_close(client);
+		return;
+	}
+
+	client->state = VNC_CLIENT_STATE_WAITING_FOR_INIT;
 }
 
 static int on_vencrypt_plain_auth_message(struct nvnc_client* client)
@@ -146,6 +172,8 @@ int vencrypt_handle_message(struct nvnc_client* client)
 		return on_vencrypt_version_message(client);
 	case VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_SUBTYPE:
 		return on_vencrypt_subtype_message(client);
+	case VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_X509_NONE:
+		return 0;
 	case VNC_CLIENT_STATE_WAITING_FOR_VENCRYPT_PLAIN_AUTH:
 		return on_vencrypt_plain_auth_message(client);
 	default:;

@@ -53,26 +53,18 @@ static ALWAYS_INLINE void precompressor_do_tile_rle_inner(
 		struct precompressor* self, struct precompressor_tile* tile,
 		int width, int height, int bpp)
 {
-	int i;
-	int end = 0;
-	for (i = 0; i < PRECOMPRESSOR_MAX_RUNS; ++i) {
-		if (end >= width * height)
-			break;
-		int len = 1;
-		uint8_t* first = tile->buffer + end * bpp;
-		for (;;) {
-			int pos = end + len;
-			if (pos >= width * height)
-				break;
-			uint8_t* candidate = tile->buffer + pos * bpp;
-			if (memcmp(first, candidate, bpp) != 0)
-				break;
-			++len;
-		}
-		end += len;
-		tile->runs[i] = end; // end of run i
+	int i, n = 0;
+
+	for (i = 0; i < width * height - 1 && n < PRECOMPRESSOR_MAX_RUNS - 1; ++i) {
+		uint8_t* a = tile->buffer + i * bpp;
+		uint8_t* b = tile->buffer + (i + 1) * bpp;
+
+		tile->runs[n] = i + 1;
+		n += memcmp(a, b, bpp) != 0;
 	}
-	tile->n_runs = i;
+
+	tile->runs[n++] = i + 1;
+	tile->n_runs = n;
 }
 
 static void precompressor_do_tile_rle(struct precompressor* self,

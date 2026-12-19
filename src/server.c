@@ -2182,9 +2182,9 @@ static enum rfb_resize_status check_desktop_layout(struct nvnc_client* client,
 			return RFB_RESIZE_STATUS_INVALID_LAYOUT;
 		}
 
-		for (size_t r = 0; r < i; ++i)
+		for (size_t r = 0; r < i; ++r)
 			if (layout->display_layouts[r].id == d->id) {
-				nvnc_log(NVNC_LOG_ERROR, "Got repeted display id");
+				nvnc_log(NVNC_LOG_ERROR, "Got repeated display id");
 				return RFB_RESIZE_STATUS_INVALID_LAYOUT;
 			}
 	}

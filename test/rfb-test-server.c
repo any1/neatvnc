@@ -2,7 +2,8 @@
  * Minimal neatvnc test server for RFB handshake tests.
  *
  * Usage:
- *   rfb-test-server --port PORT --auth-mode none|des|vencrypt --password PASS
+ *   rfb-test-server --port PORT --auth-mode none|des|vencrypt|rsa-aes \
+ *           --password PASS
  *   rfb-test-server --encrypt-challenge HEX --password PASS
  *
  * In server mode: starts listening, prints "READY <port>\n" to stdout,
@@ -123,7 +124,7 @@ int main(int argc, char* argv[])
 	/* Server mode */
 	if (!port_str) {
 		fprintf(stderr, "Usage: rfb-test-server --port PORT "
-				"--auth-mode none|des|vencrypt "
+				"--auth-mode none|des|vencrypt|rsa-aes "
 				"--password PASS [--username USER] "
 				"[--tls-cert CERT --tls-key KEY]\n");
 		return 1;
@@ -169,6 +170,16 @@ int main(int argc, char* argv[])
 			return 1;
 		}
 		rc = nvnc_enable_auth(server, NVNC_AUTH_REQUIRE_AUTH,
+				on_auth, NULL);
+		assert(rc == 0);
+	} else if (strcmp(auth_mode, "rsa-aes") == 0) {
+		if (!auth_password) {
+			fprintf(stderr, "--auth-mode rsa-aes requires --password\n");
+			return 1;
+		}
+		rc = nvnc_enable_auth(server,
+				NVNC_AUTH_REQUIRE_AUTH |
+				NVNC_AUTH_REQUIRE_ENCRYPTION,
 				on_auth, NULL);
 		assert(rc == 0);
 	}

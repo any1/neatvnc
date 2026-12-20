@@ -15,10 +15,16 @@ Verifies:
 - VeNCrypt: X509_PLAIN auth failure with wrong username
 - SetPixelFormat: true colour with 8, 16 or 32 bpp is accepted
 - SetPixelFormat: true colour with any other bpp closes the connection
+- RSA-AES: types 5 and 129 in RFB 3.8 security list
+- RSA-AES: auth success with correct credentials (AES-128 and AES-256)
+- RSA-AES: auth failure with wrong password or wrong username
+- RSA-AES: bad client hash or corrupted MAC closes the connection
+- RSA-AES: client hash pipelined with the client random
 
 Usage: python3 test_rfb_handshake.py <path-to-rfb-test-server>
 """
 
+import hashlib
 import os
 import signal
 import socket
@@ -29,6 +35,15 @@ import sys
 import tempfile
 import unittest
 
+try:
+    from cryptography.hazmat.primitives import cmac
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from cryptography.hazmat.primitives.ciphers import (
+        Cipher, algorithms, modes)
+    HAVE_CRYPTOGRAPHY = True
+except ImportError:
+    HAVE_CRYPTOGRAPHY = False
+
 
 def find_free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -37,6 +52,10 @@ def find_free_port():
 
 
 SERVER_BIN = None
+CLIENT_RSA_KEY = None
+
+RFB_SECURITY_TYPE_RSA_AES = 5
+RFB_SECURITY_TYPE_RSA_AES256 = 129
 
 
 class ServerProcess:
@@ -530,6 +549,274 @@ class TestSetPixelFormat(unittest.TestCase):
         self._assert_rejected(255)
 
 
+class EAXCipher:
+    """AES-EAX with the RFB RSA-AES nonce: a 128-bit little-endian counter."""
+
+    def __init__(self, key):
+        self.key = key
+        self.counter = 0
+
+    def _omac(self, tag, data):
+        c = cmac.CMAC(algorithms.AES(self.key))
+        c.update(bytes(15) + bytes([tag]) + data)
+        return c.finalize()
+
+    def _ctr(self, iv, data):
+        cipher = Cipher(algorithms.AES(self.key), modes.CTR(iv))
+        ctx = cipher.encryptor()
+        return ctx.update(data) + ctx.finalize()
+
+    def _next_nonce(self):
+        nonce = self.counter.to_bytes(16, 'little')
+        self.counter += 1
+        return nonce
+
+    def _mac(self, n, ad, ciphertext):
+        h = self._omac(1, ad)
+        c = self._omac(2, ciphertext)
+        return bytes(a ^ b ^ d for a, b, d in zip(n, h, c))
+
+    def encrypt(self, plaintext, ad):
+        n = self._omac(0, self._next_nonce())
+        ciphertext = self._ctr(n, plaintext)
+        return ciphertext, self._mac(n, ad, ciphertext)
+
+    def decrypt(self, ciphertext, ad, mac):
+        n = self._omac(0, self._next_nonce())
+        if self._mac(n, ad, ciphertext) != mac:
+            raise ValueError('RSA-AES message authentication failed')
+        return self._ctr(n, ciphertext)
+
+
+RSA_AES_PARAMS = {
+    RFB_SECURITY_TYPE_RSA_AES: (hashlib.sha1, 16, 16),
+    RFB_SECURITY_TYPE_RSA_AES256: (hashlib.sha256, 32, 32),
+}
+
+
+class RSAAESConnection(RFBConnection):
+    """RFB connection that speaks the RSA-AES security type."""
+
+    def __init__(self, port, sec_type):
+        self.sec_type = sec_type
+        self.hash_fn, self.key_len, self.random_len = RSA_AES_PARAMS[sec_type]
+        self.client_key = CLIENT_RSA_KEY
+        self.enc = None
+        self.dec = None
+        self.plain_buffer = b''
+        super().__init__(port, 'RFB 003.008\n')
+
+    @staticmethod
+    def _encode_pub_key(pub):
+        numbers = pub.public_numbers()
+        key_len = (pub.key_size + 7) // 8
+        return (struct.pack('!I', pub.key_size) +
+                numbers.n.to_bytes(key_len, 'big') +
+                numbers.e.to_bytes(key_len, 'big'))
+
+    def read_server_pub_key(self):
+        bits = struct.unpack('!I', self.recv_exact(4))[0]
+        key_len = (bits + 7) // 8
+        n = int.from_bytes(self.recv_exact(key_len), 'big')
+        e = int.from_bytes(self.recv_exact(key_len), 'big')
+        self.server_pub = rsa.RSAPublicNumbers(e, n).public_key()
+        self.server_pub_msg = self._encode_pub_key(self.server_pub)
+
+    def send_client_pub_key(self):
+        self.client_pub_msg = self._encode_pub_key(
+            self.client_key.public_key())
+        self.sock.sendall(self.client_pub_msg)
+
+    def read_server_random(self):
+        length = struct.unpack('!H', self.recv_exact(2))[0]
+        ciphertext = self.recv_exact(length)
+        self.server_random = self.client_key.decrypt(
+            ciphertext, padding.PKCS1v15())
+        assert len(self.server_random) == self.random_len
+
+    def make_client_random_msg(self):
+        self.client_random = os.urandom(self.random_len)
+        ciphertext = self.server_pub.encrypt(
+            self.client_random, padding.PKCS1v15())
+        return struct.pack('!H', len(ciphertext)) + ciphertext
+
+    def start_encryption(self):
+        client_key = self.hash_fn(
+            self.server_random + self.client_random).digest()
+        server_key = self.hash_fn(
+            self.client_random + self.server_random).digest()
+        self.enc = EAXCipher(client_key[:self.key_len])
+        self.dec = EAXCipher(server_key[:self.key_len])
+
+    def encrypt_msg(self, payload):
+        length = struct.pack('!H', len(payload))
+        ciphertext, mac = self.enc.encrypt(payload, length)
+        return length + ciphertext + mac
+
+    def send_encrypted(self, payload):
+        self.sock.sendall(self.encrypt_msg(payload))
+
+    def _recv_encrypted_msg(self):
+        length_be = super().recv_exact(2)
+        length = struct.unpack('!H', length_be)[0]
+        ciphertext = super().recv_exact(length)
+        mac = super().recv_exact(16)
+        return self.dec.decrypt(ciphertext, length_be, mac)
+
+    def recv_exact(self, n):
+        if not self.dec:
+            return super().recv_exact(n)
+        while len(self.plain_buffer) < n:
+            self.plain_buffer += self._recv_encrypted_msg()
+        data = self.plain_buffer[:n]
+        self.plain_buffer = self.plain_buffer[n:]
+        return data
+
+    def recv_all(self, timeout=2):
+        self.sock.settimeout(timeout)
+        try:
+            while True:
+                self.plain_buffer += self._recv_encrypted_msg()
+        except (socket.timeout, ConnectionError):
+            pass
+        data = self.plain_buffer
+        self.plain_buffer = b''
+        return data
+
+    def server_hash(self):
+        return self.hash_fn(self.server_pub_msg + self.client_pub_msg).digest()
+
+    def client_hash(self):
+        return self.hash_fn(self.client_pub_msg + self.server_pub_msg).digest()
+
+    def do_key_exchange(self):
+        types = self.read_security_type_list()
+        assert self.sec_type in types, \
+            f'{self.sec_type} not in security types: {types}'
+        self.choose_security_type(self.sec_type)
+        self.read_server_pub_key()
+        self.send_client_pub_key()
+        self.read_server_random()
+        self.sock.sendall(self.make_client_random_msg())
+        self.start_encryption()
+
+    def do_handshake(self):
+        """Complete RSA-AES negotiation up to the credentials request."""
+        self.do_key_exchange()
+        assert self.recv_exact(len(self.server_hash())) == self.server_hash()
+        self.send_encrypted(self.client_hash())
+        subtype = struct.unpack('!B', self.recv_exact(1))[0]
+        assert subtype == 1, f'Unexpected credentials subtype: {subtype}'
+
+    def send_credentials(self, username, password):
+        u = username.encode('utf-8')
+        p = password.encode('utf-8')
+        self.send_encrypted(struct.pack('!B', len(u)) + u +
+                            struct.pack('!B', len(p)) + p)
+
+
+RSA_AES_USERNAME = 'testuser'
+
+
+@unittest.skipUnless(HAVE_CRYPTOGRAPHY, 'python cryptography not available')
+class TestRSAAES(unittest.TestCase):
+    server = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ServerProcess('rsa-aes', PASSWORD,
+                                   username=RSA_AES_USERNAME)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+
+    def _connect(self, sec_type):
+        c = RSAAESConnection(self.server.port, sec_type)
+        c.do_handshake()
+        return c
+
+    def _assert_auth_success(self, sec_type):
+        with self._connect(sec_type) as c:
+            c.send_credentials(RSA_AES_USERNAME, PASSWORD)
+            self.assertEqual(c.read_security_result(), 0)
+            c.send_encrypted(struct.pack('!B', 1))
+            self.assertEqual(c.read_server_init(), (64, 64))
+
+    def test_rsa_aes_in_security_list(self):
+        """RFB 3.8: security type list includes RSA-AES (5) and RSA-AES256 (129)."""
+        with RFBConnection(self.server.port, 'RFB 003.008\n') as c:
+            types = c.read_security_type_list()
+            self.assertIn(RFB_SECURITY_TYPE_RSA_AES, types)
+            self.assertIn(RFB_SECURITY_TYPE_RSA_AES256, types)
+            self.assertNotIn(2, types)
+
+    def test_rsa_aes_auth_success(self):
+        """RSA-AES: correct credentials -> SecurityResult 0 and ServerInit."""
+        self._assert_auth_success(RFB_SECURITY_TYPE_RSA_AES)
+
+    def test_rsa_aes256_auth_success(self):
+        """RSA-AES256: correct credentials -> SecurityResult 0 and ServerInit."""
+        self._assert_auth_success(RFB_SECURITY_TYPE_RSA_AES256)
+
+    def test_rsa_aes_wrong_password(self):
+        """RSA-AES: wrong password -> SecurityResult 1 + reason."""
+        with self._connect(RFB_SECURITY_TYPE_RSA_AES) as c:
+            c.send_credentials(RSA_AES_USERNAME, 'wrongpass')
+            c.read_security_result_failure()
+
+    def test_rsa_aes256_wrong_password(self):
+        """RSA-AES256: wrong password -> SecurityResult 1 + reason."""
+        with self._connect(RFB_SECURITY_TYPE_RSA_AES256) as c:
+            c.send_credentials(RSA_AES_USERNAME, 'wrongpass')
+            c.read_security_result_failure()
+
+    def test_rsa_aes_wrong_username(self):
+        """RSA-AES: wrong username -> SecurityResult 1 + reason."""
+        with self._connect(RFB_SECURITY_TYPE_RSA_AES) as c:
+            c.send_credentials('wronguser', PASSWORD)
+            c.read_security_result_failure()
+
+    def test_rsa_aes_bad_client_hash(self):
+        """RSA-AES: wrong client hash closes the connection."""
+        with RSAAESConnection(self.server.port,
+                              RFB_SECURITY_TYPE_RSA_AES) as c:
+            c.do_key_exchange()
+            c.recv_exact(len(c.server_hash()))
+            c.send_encrypted(bytes(len(c.client_hash())))
+            self.assertTrue(c.is_closed_by_server())
+
+    def test_rsa_aes_bad_mac(self):
+        """RSA-AES: message with a corrupted MAC closes the connection."""
+        with RSAAESConnection(self.server.port,
+                              RFB_SECURITY_TYPE_RSA_AES) as c:
+            c.do_key_exchange()
+            c.recv_exact(len(c.server_hash()))
+            msg = bytearray(c.encrypt_msg(c.client_hash()))
+            msg[-1] ^= 0xff
+            c.sock.sendall(msg)
+            self.assertTrue(c.is_closed_by_server())
+
+    def test_rsa_aes_pipelined_client_hash(self):
+        """RSA-AES: client random and client hash sent in one segment."""
+        with RSAAESConnection(self.server.port,
+                              RFB_SECURITY_TYPE_RSA_AES) as c:
+            types = c.read_security_type_list()
+            self.assertIn(RFB_SECURITY_TYPE_RSA_AES, types)
+            c.choose_security_type(RFB_SECURITY_TYPE_RSA_AES)
+            c.read_server_pub_key()
+            c.send_client_pub_key()
+            c.read_server_random()
+            msg = c.make_client_random_msg()
+            c.start_encryption()
+            c.sock.sendall(msg + c.encrypt_msg(c.client_hash()))
+            self.assertEqual(c.recv_exact(len(c.server_hash())),
+                             c.server_hash())
+            self.assertEqual(struct.unpack('!B', c.recv_exact(1))[0], 1)
+            c.send_credentials(RSA_AES_USERNAME, PASSWORD)
+            self.assertEqual(c.read_security_result(), 0)
+
+
 if __name__ == '__main__':
     if len(sys.argv) < 2:
         print(f'Usage: {sys.argv[0]} <path-to-rfb-test-server>', file=sys.stderr)
@@ -537,4 +824,6 @@ if __name__ == '__main__':
     SERVER_BIN = sys.argv[1]
     # Remove our arg so unittest doesn't see it
     sys.argv = sys.argv[:1]
+    if HAVE_CRYPTOGRAPHY:
+        CLIENT_RSA_KEY = rsa.generate_private_key(65537, 2048)
     unittest.main(verbosity=2)

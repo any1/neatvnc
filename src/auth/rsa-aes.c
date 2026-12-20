@@ -173,6 +173,16 @@ static int on_rsa_aes_challenge(struct nvnc_client* client)
 	stream_upgrade_to_rsa_eas(client->net_stream, client->rsa.cipher_type,
 			server_session_key, client_session_key);
 
+	// What remains of the buffer is ciphertext and must be deciphered
+	size_t msg_size = sizeof(*msg) + length;
+	size_t remainder = client->buffer_len - msg_size;
+	uint8_t* tail = client->msg_buffer + client->buffer_index + msg_size;
+	stream_rsa_aes_read_buffer_append(client->net_stream, tail, remainder);
+	client->buffer_len -= remainder;
+	client->buffer_len += stream_rsa_aes_process_messages(
+			client->net_stream, tail,
+			MSG_BUFFER_SIZE - client->buffer_len);
+
 	size_t server_key_len = crypto_rsa_pub_key_length(server->rsa_pub);
 	uint8_t* server_modulus = malloc(server_key_len * 2);
 	uint8_t* server_exponent = server_modulus + server_key_len;
@@ -216,7 +226,7 @@ static int on_rsa_aes_challenge(struct nvnc_client* client)
 
 	client->state = VNC_CLIENT_STATE_WAITING_FOR_RSA_AES_CLIENT_HASH;
 
-	return sizeof(*msg) + length;
+	return msg_size;
 }
 
 static int on_rsa_aes_client_hash(struct nvnc_client* client)

@@ -108,4 +108,8 @@ int stream_upgrade_to_tls(struct stream* self, void* context);
 int stream_upgrade_to_rsa_eas(struct stream* base,
 		enum crypto_cipher_type cipher_type,
 		const uint8_t* enc_key, const uint8_t* dec_key);
+ssize_t stream_rsa_aes_process_messages(struct stream* base, void* dst,
+		size_t size);
+int stream_rsa_aes_read_buffer_append(struct stream* base, const void* data,
+		size_t size);
 #endif

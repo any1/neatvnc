@@ -44,12 +44,29 @@ struct stream_rsa_aes {
 static_assert(sizeof(struct stream_rsa_aes) <= STREAM_ALLOC_SIZE,
 		"struct stream_rsa_aes has grown too large, increase STREAM_ALLOC_SIZE");
 
+static struct stream_impl impl;
+
 static void stream_rsa_aes_destroy(struct stream* base)
 {
 	struct stream_rsa_aes* self = (struct stream_rsa_aes*)base;
 	crypto_cipher_del(self->cipher);
 	free(self->read_buffer);
 	stream_tcp_destroy(base);
+}
+
+int stream_rsa_aes_read_buffer_append(struct stream* base, const void* data,
+		size_t size)
+{
+	assert(base->impl == &impl);
+
+	struct stream_rsa_aes* self = (struct stream_rsa_aes*)base;
+
+	if (self->read_index + size >= RSA_AES_BUFFER_SIZE)
+		return -1;
+
+	memcpy(self->read_buffer + self->read_index, data, size);
+	self->read_index += size;
+	return 0;
 }
 
 static ssize_t stream_rsa_aes_read_into_buffer(struct stream_rsa_aes* self)
@@ -118,13 +135,12 @@ static ssize_t stream_rsa_aes_read_message(struct stream_rsa_aes* self,
 	return n;
 }
 
-static ssize_t stream_rsa_aes_read(struct stream* base, void* dst, size_t size)
+ssize_t stream_rsa_aes_process_messages(struct stream* base,
+		void* dst, size_t size)
 {
-	struct stream_rsa_aes* self = (struct stream_rsa_aes*)base;
+	assert(base->impl == &impl);
 
-	ssize_t n_read = stream_rsa_aes_read_into_buffer(self);
-	if (n_read <= 0)
-		return n_read;
+	struct stream_rsa_aes* self = (struct stream_rsa_aes*)base;
 
 	size_t total_read = 0;
 
@@ -146,6 +162,17 @@ static ssize_t stream_rsa_aes_read(struct stream* base, void* dst, size_t size)
 	}
 
 	return total_read;
+}
+
+static ssize_t stream_rsa_aes_read(struct stream* base, void* dst, size_t size)
+{
+	struct stream_rsa_aes* self = (struct stream_rsa_aes*)base;
+
+	ssize_t n_read = stream_rsa_aes_read_into_buffer(self);
+	if (n_read <= 0)
+		return n_read;
+
+	return stream_rsa_aes_process_messages(base, dst, size);
 }
 
 static int stream_rsa_aes_send(struct stream* base, struct rcbuf* payload)

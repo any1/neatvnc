@@ -43,6 +43,9 @@ enum stream_state {
 enum stream_event {
 	STREAM_EVENT_READ,
 	STREAM_EVENT_REMOTE_CLOSED,
+#ifdef ENABLE_TLS
+	STREAM_EVENT_TLS_READY,
+#endif
 };
 
 struct stream;

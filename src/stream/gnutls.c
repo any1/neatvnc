@@ -244,6 +244,10 @@ static int stream__try_tls_accept(struct stream* base)
 	if (rc == GNUTLS_E_SUCCESS) {
 		self->base.state = STREAM_STATE_TLS_READY;
 		stream__poll_r(base);
+
+		if (self->base.on_event)
+			self->base.on_event(base, STREAM_EVENT_TLS_READY);
+
 		return 0;
 	}
 

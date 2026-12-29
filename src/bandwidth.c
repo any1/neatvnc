@@ -100,7 +100,7 @@ void bwe_update_rtt_min(struct bwe* self, int rtt_min)
 	self->rtt_min = rtt_min;
 }
 
-int bwe_get_estimate(const struct bwe* self)
+double bwe_get_estimate(const struct bwe* self)
 {
-	return round(self->estimate);
+	return self->estimate;
 }

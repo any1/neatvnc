@@ -1226,11 +1226,11 @@ static void process_fb_update_requests(struct nvnc_client* client)
 	if (!client_has_damage(client))
 		return;
 
-	int bandwidth = bwe_get_estimate(client->bwe);
+	double bandwidth = bwe_get_estimate(client->bwe);
 	if (bandwidth != 0) {
 		double max_delay = 33.333e-3;
-		int max_inflight = round(bandwidth *
-				(max_delay + client->min_rtt * 1e-6));
+		double max_inflight = bandwidth *
+				(max_delay + client->min_rtt * 1e-6);
 
 		// If there is already more data inflight than the link can
 		// handle, let's not put more load on it:

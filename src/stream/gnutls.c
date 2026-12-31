@@ -17,7 +17,6 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
-#include <string.h>
 #include <assert.h>
 #include <errno.h>
 #include <sys/uio.h>
@@ -91,8 +90,10 @@ static int stream_gnutls__flush(struct stream* base)
 		if (req->payload->size == 0)
 			goto req_done;
 
+		const char* data = req->payload->payload;
 		ssize_t n_sent = gnutls_record_send(self->session,
-				req->payload->payload, req->payload->size);
+				data + req->offset,
+				req->payload->size - req->offset);
 		if (n_sent < 0) {
 			if (gnutls_error_is_fatal(n_sent)) {
 				stream_close(base);
@@ -106,19 +107,15 @@ static int stream_gnutls__flush(struct stream* base)
 
 		self->base.bytes_sent += n_sent;
 
-		ssize_t remaining = req->payload->size - n_sent;
+		req->offset += n_sent;
 
-		if (remaining > 0) {
-			char* p = req->payload->payload;
-			size_t s = req->payload->size;
-			memmove(p, p + s - remaining, remaining);
-			req->payload->size = remaining;
+		if (req->offset < req->payload->size) {
 			stream__poll_rw(base);
 			rc = 1;
 			goto done;
 		}
 
-		assert(remaining == 0);
+		assert(req->offset == req->payload->size);
 
 req_done:
 		TAILQ_REMOVE(&base->send_queue, req, link);

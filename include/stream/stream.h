@@ -52,6 +52,7 @@ typedef void (*stream_event_fn)(struct stream*, enum stream_event);
 
 struct stream_req {
 	struct rcbuf* payload;
+	size_t offset;
 	TAILQ_ENTRY(stream_req) link;
 };
 
